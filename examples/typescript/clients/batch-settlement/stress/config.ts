@@ -18,6 +18,18 @@ export type StressConfig = {
   /** Offered payments per second during the steady phase. */
   rps: number;
   durationMs: number;
+  /** Fraction of channels opened in the warmup phase before steady/ladder starts (0-1). */
+  warmupShare: number;
+  /** Maximum time allowed for the warmup phase. */
+  warmupTimeoutMs: number;
+  /** Optional comma-separated RPS ladder; when non-empty, runs stepped rates instead of steady. */
+  rates: number[];
+  /** Duration of each step when running a rate ladder. */
+  stepDurationMs: number;
+  /** Rest period between steps when running a rate ladder. */
+  restDurationMs: number;
+  /** Per-request HTTP timeout in milliseconds. */
+  requestTimeoutMs: number;
   /** Maximum number of initial channel deposits in flight during the opening ramp. */
   openConcurrency: number;
   maxInflight: number;
@@ -40,6 +52,14 @@ export type StressConfig = {
   /** How long to keep re-reading the onchain backlog after the load; 0 takes one snapshot. */
   backlogWaitMs: number;
   backlogPollIntervalMs: number;
+  /** Interval for mid-run onchain backlog sampling; 0 disables mid-run sampling. */
+  backlogSampleIntervalMs: number;
+  /** Stop-rule & check limit on response error rate (0-1). */
+  maxErrorRate: number;
+  /** Stop-rule & check minimum achieved/offered ratio (0-1). */
+  minAchievedFraction: number;
+  /** Optional stop-rule & check limit on voucher p99 latency in milliseconds. */
+  maxP99Ms: number | undefined;
 };
 
 /**
@@ -108,6 +128,17 @@ export function loadConfig(): StressConfig {
   if (backlogPollIntervalMs < MIN_BACKLOG_POLL_INTERVAL_MS) {
     throw new Error("STRESS_BACKLOG_POLL_INTERVAL must be at least 1s");
   }
+  const backlogSampleIntervalMs = parseDuration(
+    process.env.STRESS_BACKLOG_SAMPLE_INTERVAL ?? "0",
+    "STRESS_BACKLOG_SAMPLE_INTERVAL",
+  );
+  if (backlogSampleIntervalMs > 0 && backlogSampleIntervalMs < MIN_BACKLOG_POLL_INTERVAL_MS) {
+    throw new Error("STRESS_BACKLOG_SAMPLE_INTERVAL must be 0 or at least 1s");
+  }
+  const rates = parseRates(process.env.STRESS_RATES);
+  const rawMaxP99 = process.env.STRESS_MAX_P99_MS?.trim();
+  const maxP99Ms =
+    rawMaxP99 === undefined || rawMaxP99 === "" ? undefined : numberEnv("STRESS_MAX_P99_MS", 0, 1);
   return {
     evmPrivateKey: evmPrivateKey as `0x${string}`,
     seed: process.env.STRESS_SEED?.trim() || "x402-stress-default-seed",
@@ -119,6 +150,21 @@ export function loadConfig(): StressConfig {
     channels,
     rps: numberEnv("STRESS_RPS", 5, 0.001),
     durationMs: parseDuration(process.env.STRESS_DURATION ?? "10m", "STRESS_DURATION"),
+    warmupShare: numberEnv("STRESS_WARMUP_SHARE", 0.8, 0, 1),
+    warmupTimeoutMs: parseDuration(
+      process.env.STRESS_WARMUP_TIMEOUT ?? "10m",
+      "STRESS_WARMUP_TIMEOUT",
+    ),
+    rates,
+    stepDurationMs: parseDuration(process.env.STRESS_STEP_DURATION ?? "2m", "STRESS_STEP_DURATION"),
+    restDurationMs: parseDuration(
+      process.env.STRESS_REST_DURATION ?? "30s",
+      "STRESS_REST_DURATION",
+    ),
+    requestTimeoutMs: parseDuration(
+      process.env.STRESS_REQUEST_TIMEOUT ?? "30s",
+      "STRESS_REQUEST_TIMEOUT",
+    ),
     openConcurrency: numberEnv("STRESS_OPEN_CONCURRENCY", 8, 1),
     maxInflight: numberEnv("STRESS_MAX_INFLIGHT", 64, 1),
     cbbtcShare: numberEnv("STRESS_CBBTC_SHARE", 0.01, 0, 1),
@@ -139,6 +185,10 @@ export function loadConfig(): StressConfig {
     ),
     backlogWaitMs: parseDuration(process.env.STRESS_BACKLOG_WAIT ?? "0", "STRESS_BACKLOG_WAIT"),
     backlogPollIntervalMs,
+    backlogSampleIntervalMs,
+    maxErrorRate: numberEnv("STRESS_MAX_ERROR_RATE", 0.05, 0, 1),
+    minAchievedFraction: numberEnv("STRESS_MIN_ACHIEVED_FRACTION", 0.9, 0, 1),
+    maxP99Ms,
   };
 }
 
@@ -177,6 +227,26 @@ function parseAtomicBudget(raw: string, name: string): bigint {
  * @returns `cbbtc` or `usdc`.
  */
 export function tokenKeyForChannel(index: number, cbbtcShare: number): "usdc" | "cbbtc" {
-  const cbbtcSlots = Math.round(cbbtcShare * 100);
-  return index % 100 >= 100 - cbbtcSlots ? "cbbtc" : "usdc";
+  if (cbbtcShare <= 0) return "usdc";
+  if (cbbtcShare >= 1) return "cbbtc";
+  const cbbtcSlots = Math.round(cbbtcShare * 1000);
+  return index % 1000 >= 1000 - cbbtcSlots ? "cbbtc" : "usdc";
+}
+
+/**
+ * Parses an optional comma-separated list of positive RPS values for ladder mode.
+ *
+ * @param raw - Raw `STRESS_RATES` value.
+ * @returns Parsed positive RPS numbers, or an empty list when unset.
+ */
+function parseRates(raw: string | undefined): number[] {
+  const trimmed = raw?.trim();
+  if (!trimmed) return [];
+  return trimmed.split(",").map(part => {
+    const value = Number(part.trim());
+    if (!Number.isFinite(value) || value <= 0) {
+      throw new Error(`STRESS_RATES must contain positive numbers, got "${raw}"`);
+    }
+    return value;
+  });
 }

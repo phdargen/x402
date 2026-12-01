@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createWalletClient, erc20Abi, formatEther, http } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { baseSepolia } from "viem/chains";
+import { AtomicBudget } from "./stress/budget";
 import {
   createBaseSepoliaClient,
   isBacklogDrained,
@@ -14,8 +15,16 @@ import {
   type BacklogSnapshot,
   type BacklogTimelineEntry,
 } from "./stress/chain";
-import { AtomicBudget } from "./stress/budget";
 import { StressChannel, type StressServerConfig } from "./stress/channel";
+import {
+  evaluateRunChecks,
+  evaluateStopRules,
+  formatStageTable,
+  type CheckResult,
+  type ServerChargeDelta,
+  type StopRuleLimits,
+  type StopRuleTrip,
+} from "./stress/checks";
 import { loadConfig, NETWORK, tokenKeyForChannel, type StressConfig } from "./stress/config";
 import { StressFailureRecorder } from "./stress/failures";
 import { ChannelSampler, exponentialIntervalMs, sleep } from "./stress/random";
@@ -24,7 +33,13 @@ import {
   signerBalanceReport,
   type SignerBalanceReport,
 } from "./stress/signers";
-import { distributionReport, formatAtomic, formatTokenAtomic, StressStats } from "./stress/stats";
+import {
+  distributionReport,
+  formatAtomic,
+  formatTokenAtomic,
+  StressStats,
+  type PhaseReportSummary,
+} from "./stress/stats";
 
 loadDotenv();
 
@@ -33,8 +48,9 @@ loadDotenv();
  *
  * One funded payer, many channels. Channel `i` has its own unfunded voucher signer
  * (derived from the seed) and salt `i`, so a single `EVM_PRIVATE_KEY` can hold thousands of
- * distinct channels. It runs an open-loop steady phase with Poisson arrivals that gradually
- * opens channels, then takes one onchain backlog snapshot for the report.
+ * distinct channels. Supports a decoupled warmup phase, open-loop Poisson steady or stepped
+ * rate-ladder phases, mid-run and post-run onchain backlog polling, and automated pass/fail
+ * checks.
  */
 
 const PENDING_GRACE_MS = 120_000;
@@ -166,49 +182,115 @@ function openingChannelCount(channels: StressChannel[]): number {
 }
 
 /**
- * Computes the number of channels that should have been started by this point in the ramp.
+ * Computes the number of channels that should have been started by this point in a phase.
  *
- * @param elapsedMs - Milliseconds since the steady phase started.
- * @param durationMs - Duration of the steady phase.
+ * @param elapsedMs - Milliseconds since the phase started.
+ * @param durationMs - Duration of the phase.
+ * @param initialStarted - Channels already started before this phase.
  * @param totalChannels - Total configured channels.
  * @returns Target number of started channels.
  */
-function openingTargetCount(elapsedMs: number, durationMs: number, totalChannels: number): number {
-  if (durationMs <= 0) return totalChannels;
-  return Math.min(totalChannels, Math.max(1, Math.ceil((elapsedMs / durationMs) * totalChannels)));
+function openingTargetCount(
+  elapsedMs: number,
+  durationMs: number,
+  initialStarted: number,
+  totalChannels: number,
+): number {
+  const remaining = Math.max(0, totalChannels - initialStarted);
+  if (remaining === 0 || durationMs <= 0) return totalChannels;
+  const newlyTarget = Math.min(remaining, Math.ceil((elapsedMs / durationMs) * remaining));
+  return Math.min(totalChannels, Math.max(1, initialStarted + newlyTarget));
 }
 
 /**
- * Open-loop Poisson arrivals. New channels are opened progressively over the steady
- * phase, while arrivals otherwise use already-open channels. The schedule never waits for
- * responses, so a slow facilitator shows up as dropped or late arrivals instead of a silently
- * reduced rate.
+ * Opens an initial cohort of channels before steady-state or ladder measurement begins.
  *
  * @param channels - All channels.
+ * @param targetCount - Number of channels to open during warmup.
  * @param cfg - Stress configuration.
  * @param stats - Shared stats.
- * @returns The promises of requests still in flight when the phase ended.
  */
-async function steadyPhase(
+async function warmupPhase(
   channels: StressChannel[],
+  targetCount: number,
   cfg: StressConfig,
   stats: StressStats,
-): Promise<Set<Promise<void>>> {
+): Promise<void> {
   console.log(
-    `Steady phase: interleaved load at ${cfg.rps}/s for ${Math.round(cfg.durationMs / 1000)}s ` +
-      `(ramping ${channels.length} channels, max initial-deposit concurrency ${cfg.openConcurrency}; ` +
-      `hot ${Math.round(cfg.hotShare * 100)}%, zipf s=${cfg.zipfS}, max inflight ${cfg.maxInflight}, ` +
-      `refund probability ${cfg.refundProbability}, fraction ${cfg.refundFraction})`,
+    `Warmup phase: opening ${targetCount}/${channels.length} channels ` +
+      `(concurrency ${cfg.openConcurrency}, timeout ${Math.round(cfg.warmupTimeoutMs / 1000)}s)`,
+  );
+  const deadline = performance.now() + cfg.warmupTimeoutMs;
+  const targets = channels.slice(0, targetCount);
+  let cursor = 0;
+
+  const worker = async (): Promise<void> => {
+    while (!stopRequested && performance.now() < deadline) {
+      const index = cursor;
+      cursor += 1;
+      if (index >= targets.length) return;
+      const channel = targets[index];
+      if (channel.opened || channel.exhausted || channel.busy) continue;
+      stats.recordOffered();
+      channel.busy = true;
+      stats.adjustInflight(1);
+      const startedAt = performance.now();
+      try {
+        await channel.pay();
+      } finally {
+        stats.recordOccupancy(performance.now() - startedAt);
+        channel.busy = false;
+        stats.adjustInflight(-1);
+      }
+    }
+  };
+
+  const workers = Array.from({ length: Math.min(cfg.openConcurrency, targetCount) }, () =>
+    worker(),
+  );
+  await Promise.all(workers);
+  const opened = channels.filter(channel => channel.opened).length;
+  console.log(`Warmup phase ended with ${opened}/${channels.length} channels opened`);
+}
+
+/**
+ * Runs one open-loop Poisson rate phase (steady or ladder step).
+ *
+ * @param options - Phase execution parameters.
+ * @param options.phaseName - Name for logging.
+ * @param options.channels - All channels.
+ * @param options.rps - Target offered requests per second.
+ * @param options.durationMs - Phase duration in milliseconds.
+ * @param options.openRemaining - Whether to progressively open remaining unopened channels.
+ * @param options.cfg - Stress configuration.
+ * @param options.stats - Shared stats.
+ * @returns The promises of requests still in flight when the phase ended.
+ */
+async function runRatePhase(options: {
+  phaseName: string;
+  channels: StressChannel[];
+  rps: number;
+  durationMs: number;
+  openRemaining: boolean;
+  cfg: StressConfig;
+  stats: StressStats;
+}): Promise<Set<Promise<void>>> {
+  const { phaseName, channels, rps, durationMs, openRemaining, cfg, stats } = options;
+  console.log(
+    `Phase ${phaseName}: open-loop ${rps}/s for ${Math.round(durationMs / 1000)}s ` +
+      `(openRemaining=${openRemaining}, hot ${Math.round(cfg.hotShare * 100)}%, zipf s=${cfg.zipfS}, ` +
+      `max inflight ${cfg.maxInflight}, refund probability ${cfg.refundProbability})`,
   );
   const sampler = new ChannelSampler(channels.length, cfg.hotShare, cfg.zipfS);
   const pending = new Set<Promise<void>>();
   let nextUnopenedIndex = 0;
+  const initialStarted = startedChannelCount(channels);
   const startedAt = performance.now();
-  const endAt = performance.now() + cfg.durationMs;
-  let nextAt = performance.now();
+  const endAt = startedAt + durationMs;
+  let nextAt = startedAt;
 
   while (!stopRequested) {
-    nextAt += exponentialIntervalMs(cfg.rps);
+    nextAt += exponentialIntervalMs(rps);
     if (nextAt >= endAt) break;
     await sleepUntil(nextAt);
     if (stopRequested) break;
@@ -216,17 +298,21 @@ async function steadyPhase(
     if (nextAt <= performance.now()) await sleep(0);
 
     stats.recordOffered();
-    if (stats.inflightCount >= cfg.maxInflight) {
+    const saturated = stats.inflightCount >= cfg.maxInflight;
+    stats.recordTick(saturated);
+    if (saturated) {
       stats.recordSkippedInflight();
       continue;
     }
 
     const elapsedMs = performance.now() - startedAt;
-    const targetStarted = openingTargetCount(elapsedMs, cfg.durationMs, channels.length);
-    const canStartOpening = openingChannelCount(channels) < cfg.openConcurrency;
+    const targetStarted = openRemaining
+      ? openingTargetCount(elapsedMs, durationMs, initialStarted, channels.length)
+      : initialStarted;
+    const canStartOpening = openRemaining && openingChannelCount(channels) < cfg.openConcurrency;
     let channel: StressChannel | undefined;
 
-    if (startedChannelCount(channels) < targetStarted && canStartOpening) {
+    if (openRemaining && startedChannelCount(channels) < targetStarted && canStartOpening) {
       const candidate = pickFreeUnopenedChannel(channels, nextUnopenedIndex);
       if (candidate) {
         channel = candidate.channel;
@@ -255,6 +341,7 @@ async function steadyPhase(
     }
     channel.busy = true;
     stats.adjustInflight(1);
+    const dispatchedAt = performance.now();
     const request: Promise<void> = channel
       .pay()
       .then(async outcome => {
@@ -264,6 +351,7 @@ async function steadyPhase(
       })
       .then(() => undefined)
       .finally(() => {
+        stats.recordOccupancy(performance.now() - dispatchedAt);
         channel.busy = false;
         stats.adjustInflight(-1);
         pending.delete(request);
@@ -271,7 +359,7 @@ async function steadyPhase(
     pending.add(request);
   }
   const opened = channels.filter(channel => channel.opened).length;
-  console.log(`Steady phase ended with ${opened}/${channels.length} channels opened`);
+  console.log(`Phase ${phaseName} ended with ${opened}/${channels.length} channels opened`);
   return pending;
 }
 
@@ -279,15 +367,20 @@ async function steadyPhase(
  * Waits for in-flight requests, bounded so a stuck request cannot hang the run.
  *
  * @param pending - In-flight request promises.
+ * @param stats - Shared stats to record aborted requests if the grace window expires.
  */
-async function settlePending(pending: Set<Promise<void>>): Promise<void> {
+async function settlePending(pending: Set<Promise<void>>, stats: StressStats): Promise<void> {
   if (pending.size === 0) return;
   console.log(`Waiting for ${pending.size} in-flight requests...`);
   await Promise.race([Promise.allSettled([...pending]), sleep(PENDING_GRACE_MS)]);
+  if (pending.size > 0) {
+    console.warn(`Grace period expired with ${pending.size} requests still in flight (aborted).`);
+    stats.recordAborted(pending.size);
+  }
 }
 
 /**
- * Collects channels with locally charged payments for one final onchain backlog read.
+ * Collects channels with locally charged payments for one onchain backlog read.
  *
  * @param channels - All stress channels.
  * @returns Charged channels suitable for an onchain snapshot.
@@ -345,17 +438,58 @@ async function waitForBacklog(
 }
 
 /**
- * Reads the server-side verify/settle failure reasons.
+ * Reads the server-side verify/settle failure reasons and charged totals.
  *
  * @param baseUrl - Stress server base URL.
  * @returns The server stats, or an error note.
  */
-async function fetchServerStats(baseUrl: string): Promise<unknown> {
+async function fetchServerStats(baseUrl: string): Promise<Record<string, unknown>> {
   try {
     const response = await fetch(`${baseUrl}/stress/stats`);
-    return response.ok ? await response.json() : { error: `HTTP ${response.status}` };
+    return response.ok
+      ? ((await response.json()) as Record<string, unknown>)
+      : { error: `HTTP ${response.status}` };
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * Extracts `chargedAtomic` from a `/stress/stats` payload when present and valid.
+ *
+ * @param raw - Raw `/stress/stats` JSON object.
+ * @returns Parsed atomic totals, or undefined if unavailable.
+ */
+function parseServerChargedAtomic(raw: Record<string, unknown>): ServerChargeDelta | undefined {
+  const charged = raw.chargedAtomic as Record<string, unknown> | undefined;
+  if (!charged || typeof charged.usdc !== "string" || typeof charged.cbbtc !== "string") {
+    return undefined;
+  }
+  if (!/^\d+$/.test(charged.usdc) || !/^\d+$/.test(charged.cbbtc)) {
+    return undefined;
+  }
+  return { usdc: BigInt(charged.usdc), cbbtc: BigInt(charged.cbbtc) };
+}
+
+/**
+ * Warns at startup if expected traffic on the hottest channel will trigger frequent top-ups.
+ *
+ * @param cfg - Stress configuration.
+ */
+function warnOnScaleAssumptions(cfg: StressConfig): void {
+  const totalRequests =
+    cfg.rates.length > 0
+      ? cfg.rates.reduce((sum, r) => sum + r * (cfg.stepDurationMs / 1000), 0)
+      : cfg.rps * (cfg.durationMs / 1000);
+  const vouchersPerDeposit = cfg.depositMultiplier * 2;
+  const approxHotChannelRequests =
+    totalRequests * cfg.hotShare * (1 / Math.max(1, Math.log(cfg.channels + 1)));
+  if (approxHotChannelRequests > vouchersPerDeposit * 3) {
+    console.warn(
+      `Warning: hottest channel may see ~${Math.round(approxHotChannelRequests)} requests ` +
+        `(>= 3x ~${vouchersPerDeposit} vouchers/deposit at DEPOSIT_MULTIPLIER=${cfg.depositMultiplier}), ` +
+        "which will trigger repeated onchain top-ups.",
+    );
   }
 }
 
@@ -363,35 +497,43 @@ async function fetchServerStats(baseUrl: string): Promise<unknown> {
  * Prints a compact version of the final report.
  *
  * @param report - The full report object.
+ * @param stageTable - Pre-rendered Markdown stage table.
+ * @param checks - Automated verdict checks.
+ * @param stopRule - Tripped stop rule, if any.
  */
-function printReport(report: Record<string, Record<string, unknown>>): void {
+function printReport(
+  report: Record<string, unknown>,
+  stageTable: string,
+  checks: CheckResult[],
+  stopRule: StopRuleTrip | undefined,
+): void {
   const line = "=".repeat(80);
   console.log(`\n${line}\nSTRESS CLIENT REPORT\n${line}`);
-  for (const name of ["steady", "overall"]) {
-    const phase = (name === "overall" ? report.overall : report.phases[name]) as Record<
-      string,
-      unknown
-    >;
-    console.log(
-      `${name.padEnd(8)} ${String(phase.durationSecs)}s offered=${String(phase.offeredPerSec)}/s ` +
-        `achieved=${String(phase.achievedPerSec)}/s deposits=${String(phase.depositsPerSec)}/s ` +
-        `topups=${String(phase.topupsPerSec)}/s vouchers=${String(phase.vouchersPerSec)}/s ` +
-        `refunds=${String(phase.refundsPerSec)}/s refundFailures=${String(phase.refundFailuresPerSec)}/s ` +
-        `failures=${String(phase.failuresPerSec)}/s skippedBusy=${String(phase.skippedBusy)} ` +
-        `skippedInflight=${String(phase.skippedInflight)} skippedBudget=${String(phase.skippedBudget)} ` +
-        `corrective402=${String(phase.corrective402)}`,
-    );
-    console.log(
-      `         charged ${JSON.stringify(phase.charged)} (${JSON.stringify(phase.chargedPerSec)} per s)`,
-    );
-    console.log(`         latency ${JSON.stringify(phase.latency)}`);
-    const errors = phase.errors as Record<string, number>;
-    for (const [reason, count] of Object.entries(errors).slice(0, SAMPLE_PREVIEW)) {
-      console.log(`         error x${count}: ${reason}`);
-    }
+  console.log(stageTable);
+  const overall = report.overall as PhaseReportSummary;
+  console.log(
+    `overall  ${overall.durationSecs}s offered=${overall.offeredPerSec}/s ` +
+      `achieved=${overall.achievedPerSec}/s (${(overall.achievedFraction * 100).toFixed(1)}%) ` +
+      `deposits=${overall.depositsPerSec}/s topups=${overall.topupsPerSec}/s ` +
+      `vouchers=${overall.vouchersPerSec}/s refunds=${overall.refundsPerSec}/s ` +
+      `failures=${overall.failuresPerSec}/s aborted=${overall.aborted} ` +
+      `sat=${overall.saturatedPct}% meanOcc=${overall.meanOccupancyMs}ms cpu=${overall.cpuSecs}s`,
+  );
+  console.log(
+    `         charged ${JSON.stringify(overall.charged)} (${JSON.stringify(overall.chargedPerSec)} per s)`,
+  );
+  console.log(`         latency ${JSON.stringify(overall.latency)}`);
+  for (const [reason, count] of Object.entries(overall.errors).slice(0, SAMPLE_PREVIEW)) {
+    console.log(`         error x${count}: ${reason}`);
+  }
+  if (stopRule) {
+    console.log(`stopRule ${stopRule.rule} in ${stopRule.phase}: ${stopRule.detail}`);
+  }
+  for (const check of checks) {
+    console.log(`check    [${check.state}] ${check.name}: ${check.detail}`);
   }
   console.log(`endBacklog ${JSON.stringify(report.endBacklog)}`);
-  const signerReport = report.facilitatorSignerBalances as unknown as SignerBalanceReport;
+  const signerReport = report.facilitatorSignerBalances as SignerBalanceReport;
   if (signerReport.signers.length > 0) {
     console.log(`facilitator signers (ETH, ${signerReport.network}):`);
     for (const signer of signerReport.signers) {
@@ -403,7 +545,7 @@ function printReport(report: Record<string, Record<string, unknown>>): void {
     }
     console.log(`  total delta ${signerReport.totalDeltaEth} ETH`);
   }
-  const timeline = report.backlogTimeline as unknown as BacklogTimelineEntry[];
+  const timeline = report.backlogTimeline as BacklogTimelineEntry[];
   if (timeline.length > 0) {
     const last = timeline[timeline.length - 1];
     console.log(
@@ -416,19 +558,23 @@ function printReport(report: Record<string, Record<string, unknown>>): void {
 }
 
 /**
- * Runs the steady phase, takes one end-of-run backlog snapshot, and writes the report.
+ * Runs warmup + steady or ladder phases, samples backlog, evaluates checks, and writes the report.
  */
 async function main(): Promise<void> {
   const cfg = loadConfig();
   installSignalHandler();
 
   const serverConfig = await fetchServerConfig(cfg.baseUrl);
+  const serverStatsBefore = await fetchServerStats(cfg.baseUrl);
+  const serverChargedBefore = parseServerChargedAtomic(serverStatsBefore);
   const tokens = new Map(serverConfig.tokens.map(token => [token.key, token]));
 
   const account = privateKeyToAccount(cfg.evmPrivateKey);
   const publicClient = createBaseSepoliaClient(cfg.rpcUrl);
   const payer = toClientEvmSigner(account, publicClient);
-  const stats = new StressStats();
+  const warmupCount = Math.round(cfg.channels * cfg.warmupShare);
+  const initialPhase = warmupCount > 0 ? "warmup" : cfg.rates.length > 0 ? "step-1" : "steady";
+  const stats = new StressStats(initialPhase);
   const failureRecorder = new StressFailureRecorder(cfg.reportDir);
   const maxAmountsAtomic = serverConfig.maxAmountAtomicByToken ?? {
     usdc: serverConfig.maxAmountAtomic,
@@ -490,6 +636,7 @@ async function main(): Promise<void> {
       depositMultiplier: cfg.depositMultiplier,
       depositBudget: token.key === "cbbtc" ? cbbtcBudget : undefined,
       failureRecorder,
+      requestTimeoutMs: cfg.requestTimeoutMs,
       stats,
     });
   });
@@ -501,11 +648,12 @@ async function main(): Promise<void> {
   );
   console.log(`Payer: ${account.address}`);
   console.log(
-    `Channels: ${cfg.channels} (${cbbtcChannels} cbBTC), worst-case deposit per channel ` +
+    `Channels: ${cfg.channels} (${cbbtcChannels} cbBTC, warmup ${warmupCount}), worst-case deposit per channel ` +
       `${formatAtomic(usdcDepositAtomic, tokens.get("usdc")?.decimals ?? 6)} USDC or ` +
       `${formatTokenAtomic("cbbtc", cbbtcDepositAtomic)} cbBTC; max cbBTC budget ` +
       `${formatTokenAtomic("cbbtc", cfg.cbbtcBudgetAtomic)} cbBTC`,
   );
+  warnOnScaleAssumptions(cfg);
   for (const token of serverConfig.tokens) {
     const balance = await publicClient.readContract({
       address: token.asset,
@@ -525,17 +673,109 @@ async function main(): Promise<void> {
     }
   }
 
+  const limits: StopRuleLimits = {
+    maxErrorRate: cfg.maxErrorRate,
+    minAchievedFraction: cfg.minAchievedFraction,
+    maxP99Ms: cfg.maxP99Ms,
+  };
   const startedAt = new Date();
+  const runStartPerf = performance.now();
   const progress = setInterval(() => console.log(stats.progressLine()), cfg.progressIntervalMs);
+  const midRunBacklogTimeline: BacklogTimelineEntry[] = [];
+  let midRunSampling = false;
+  const midRunTimer =
+    cfg.backlogSampleIntervalMs > 0
+      ? setInterval(() => {
+          if (midRunSampling || stopRequested) return;
+          midRunSampling = true;
+          void (async () => {
+            try {
+              const backlogChannels = await collectBacklogChannels(channels);
+              if (backlogChannels.length === 0) return;
+              const snapshot = await snapshotBacklog(publicClient, backlogChannels);
+              const entry: BacklogTimelineEntry = {
+                at: new Date().toISOString(),
+                elapsedSecs: Math.round((performance.now() - runStartPerf) / 1000),
+                snapshot,
+              };
+              midRunBacklogTimeline.push(entry);
+              console.log(`mid-run backlog +${entry.elapsedSecs}s ${JSON.stringify(snapshot)}`);
+            } catch (error) {
+              midRunBacklogTimeline.push({
+                at: new Date().toISOString(),
+                elapsedSecs: Math.round((performance.now() - runStartPerf) / 1000),
+                snapshot: { error: error instanceof Error ? error.message : String(error) },
+              });
+            } finally {
+              midRunSampling = false;
+            }
+          })();
+        }, cfg.backlogSampleIntervalMs)
+      : undefined;
 
   let endBacklog: BacklogSnapshot | { error: string } = { error: "not sampled" };
   let backlogTimeline: BacklogTimelineEntry[] = [];
+  let stopRule: StopRuleTrip | undefined;
+  const scoredPhaseNames: string[] = [];
+
   try {
-    const pending = stopRequested
-      ? new Set<Promise<void>>()
-      : await steadyPhase(channels, cfg, stats);
-    await settlePending(pending);
-    stats.endPhase();
+    if (warmupCount > 0 && !stopRequested) {
+      await warmupPhase(channels, warmupCount, cfg, stats);
+      stats.endPhase();
+    }
+
+    if (!stopRequested) {
+      if (cfg.rates.length > 0) {
+        for (let i = 0; i < cfg.rates.length && !stopRequested; i++) {
+          const rps = cfg.rates[i];
+          const phaseName = `step-${i + 1}-${rps}rps`;
+          if (i > 0 || warmupCount > 0) {
+            stats.startPhase(phaseName);
+          }
+          scoredPhaseNames.push(phaseName);
+          const pending = await runRatePhase({
+            phaseName,
+            channels,
+            rps,
+            durationMs: cfg.stepDurationMs,
+            openRemaining: false,
+            cfg,
+            stats,
+          });
+          await settlePending(pending, stats);
+          stats.endPhase();
+          const tripped = evaluateStopRules(phaseName, stats.phaseReportFor(phaseName), limits);
+          if (tripped) {
+            stopRule = tripped;
+            console.log(`Stop rule tripped in ${phaseName}: ${tripped.rule} (${tripped.detail})`);
+            break;
+          }
+          if (i + 1 < cfg.rates.length && cfg.restDurationMs > 0 && !stopRequested) {
+            console.log(`Resting ${Math.round(cfg.restDurationMs / 1000)}s before next step...`);
+            await sleepUntil(performance.now() + cfg.restDurationMs);
+          }
+        }
+      } else {
+        if (warmupCount > 0) {
+          stats.startPhase("steady");
+        }
+        scoredPhaseNames.push("steady");
+        const pending = await runRatePhase({
+          phaseName: "steady",
+          channels,
+          rps: cfg.rps,
+          durationMs: cfg.durationMs,
+          openRemaining: true,
+          cfg,
+          stats,
+        });
+        await settlePending(pending, stats);
+        stats.endPhase();
+        stopRule = evaluateStopRules("steady", stats.phaseReportFor("steady"), limits);
+      }
+    }
+
+    if (midRunTimer) clearInterval(midRunTimer);
     try {
       const backlogChannels = await collectBacklogChannels(channels);
       const snapshot = await snapshotBacklog(publicClient, backlogChannels);
@@ -549,22 +789,60 @@ async function main(): Promise<void> {
     }
   } finally {
     clearInterval(progress);
+    if (midRunTimer) clearInterval(midRunTimer);
+    await failureRecorder.close();
   }
 
   const signerEnd = await readSignerBalances(publicClient, facilitatorSigners);
   const facilitatorSignerBalances = signerBalanceReport(NETWORK, signerStart, signerEnd);
+  const serverStatsAfter = await fetchServerStats(cfg.baseUrl);
+  const serverChargedAfter = parseServerChargedAtomic(serverStatsAfter);
+  const serverChargeDelta =
+    serverChargedBefore && serverChargedAfter
+      ? {
+          usdc: serverChargedAfter.usdc - serverChargedBefore.usdc,
+          cbbtc: serverChargedAfter.cbbtc - serverChargedBefore.cbbtc,
+        }
+      : undefined;
+
+  const phaseReports = stats.phaseReports();
+  const overall = stats.overallReport();
+  const orderedPhases = stats.phaseNames().map(name => ({ name, summary: phaseReports[name] }));
+  const scoredPhases = scoredPhaseNames.map(name => ({ name, summary: phaseReports[name] }));
+  const verdict = evaluateRunChecks({
+    overall,
+    scoredPhases,
+    limits,
+    backlogWaitMs: cfg.backlogWaitMs,
+    endBacklog,
+    backlogTimeline,
+    clientChargedAtomic: stats.totalChargedAtomic,
+    serverChargeDelta,
+  });
+  const stageTable = formatStageTable(orderedPhases);
 
   const report = {
+    schemaVersion: 2,
     startedAt: startedAt.toISOString(),
     finishedAt: new Date().toISOString(),
+    passed: verdict.passed,
+    stopRule: stopRule ?? null,
+    checks: verdict.checks,
     config: {
       target: serverConfig.target ?? "unknown",
       facilitatorHost: serverConfig.facilitatorHost ?? "unknown",
       backlogWaitMs: cfg.backlogWaitMs,
+      backlogSampleIntervalMs: cfg.backlogSampleIntervalMs,
       baseUrl: cfg.baseUrl,
       channels: cfg.channels,
+      warmupShare: cfg.warmupShare,
+      warmupTimeoutMs: cfg.warmupTimeoutMs,
       rps: cfg.rps,
       durationMs: cfg.durationMs,
+      rates: cfg.rates,
+      stepDurationMs: cfg.stepDurationMs,
+      restDurationMs: cfg.restDurationMs,
+      requestTimeoutMs: cfg.requestTimeoutMs,
       openConcurrency: cfg.openConcurrency,
       maxInflight: cfg.maxInflight,
       cbbtcShare: cfg.cbbtcShare,
@@ -576,26 +854,35 @@ async function main(): Promise<void> {
       refundProbability: cfg.refundProbability,
       refundFraction: cfg.refundFraction,
       refundMinAtomic: cfg.refundMinAtomic.toString(),
+      maxErrorRate: cfg.maxErrorRate,
+      minAchievedFraction: cfg.minAchievedFraction,
+      maxP99Ms: cfg.maxP99Ms ?? null,
       maxAmountAtomicByToken: maxAmountsAtomic,
       receivers: serverConfig.receivers.length,
       payer: account.address,
     },
-    phases: stats.phaseReports(),
-    overall: stats.overallReport(),
+    phases: phaseReports,
+    overall,
+    stageTable,
     distribution: distributionReport(channels.map(channel => channel.successes)),
+    midRunBacklogTimeline,
     endBacklog,
     backlogTimeline,
     facilitatorSignerBalances,
     errors: stats.failureReport(),
     failureLog: failureRecorder.path,
-    server: await fetchServerStats(cfg.baseUrl),
+    droppedFailureLogs: failureRecorder.dropped,
+    server: serverStatsAfter,
   };
-  printReport(report as unknown as Record<string, Record<string, unknown>>);
+  printReport(report, stageTable, verdict.checks, stopRule);
 
   mkdirSync(cfg.reportDir, { recursive: true });
   const path = join(cfg.reportDir, `batch-settlement-stress-${Date.now()}.json`);
   writeFileSync(path, JSON.stringify(report, null, 2));
   console.log(`JSON report written to ${path}`);
+  if (!verdict.passed) {
+    process.exitCode = 1;
+  }
 }
 
 main().catch(error => {

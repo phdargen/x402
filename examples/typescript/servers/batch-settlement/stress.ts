@@ -10,7 +10,7 @@ import {
 } from "@x402/express";
 import { config } from "dotenv";
 import express from "express";
-import { appendFileSync, mkdirSync } from "node:fs";
+import { createWriteStream, mkdirSync, type WriteStream } from "node:fs";
 import { join } from "node:path";
 import { keccak256, toHex } from "viem";
 import { privateKeyToAddress } from "viem/accounts";
@@ -45,6 +45,7 @@ const MAX_AMOUNT_ATOMIC = process.env.STRESS_MAX_AMOUNT_ATOMIC?.trim() || "100";
 const CBBTC_MAX_AMOUNT_ATOMIC = process.env.STRESS_CBBTC_MAX_AMOUNT_ATOMIC?.trim() || "5";
 const reportDir = process.env.STRESS_REPORT_DIR?.trim() || ".";
 const MAX_REASON_LENGTH = 160;
+const MAX_FAILURE_QUEUE = 4096;
 
 /**
  * Resolves the facilitator target, exiting with a readable message when it is misconfigured.
@@ -109,6 +110,53 @@ const MAX_AMOUNT_ATOMIC_BY_TOKEN: Record<StressToken["key"], string> = {
 };
 mkdirSync(reportDir, { recursive: true });
 const failureLogPath = join(reportDir, `stress-server-${Date.now()}.ndjson`);
+const failureQueue: string[] = [];
+let failureDraining = false;
+let failureStreamClosed = false;
+const failureStream: WriteStream = createWriteStream(failureLogPath, { flags: "a" });
+failureStream.on("drain", () => {
+  failureDraining = false;
+  flushFailureQueue();
+});
+failureStream.on("error", () => {
+  failureStreamClosed = true;
+});
+
+/**
+ * Flushes queued failure log lines until backpressure resumes or the queue empties.
+ */
+function flushFailureQueue(): void {
+  while (failureQueue.length > 0) {
+    const line = failureQueue.shift()!;
+    if (!failureStream.write(line)) {
+      failureDraining = true;
+      return;
+    }
+  }
+}
+
+/**
+ * Writes one NDJSON line asynchronously without blocking the event loop.
+ *
+ * @param line - Serialized NDJSON line including trailing newline.
+ */
+function writeFailureLine(line: string): void {
+  if (failureStreamClosed) {
+    stats.droppedFailureLogs += 1;
+    return;
+  }
+  if (failureDraining) {
+    if (failureQueue.length >= MAX_FAILURE_QUEUE) {
+      stats.droppedFailureLogs += 1;
+      return;
+    }
+    failureQueue.push(line);
+    return;
+  }
+  if (!failureStream.write(line)) {
+    failureDraining = true;
+  }
+}
 
 /**
  * Derives the receiver address for an index from the seed. Receivers need no keys: they only
@@ -125,6 +173,9 @@ const receivers = Array.from({ length: RECEIVER_COUNT }, (_, index) => deriveRec
 
 const stats = {
   startedAt: new Date().toISOString(),
+  startCpu: process.cpuUsage(),
+  malformedSettleCharges: 0,
+  droppedFailureLogs: 0,
   paidRequests: 0,
   refundRequests: 0,
   chargedAtomic: { usdc: 0n, cbbtc: 0n } as Record<StressToken["key"], bigint>,
@@ -234,7 +285,7 @@ function recordFailure(
     amount: context.requirements.amount,
     ...(safeChannelState ? { channelState: safeChannelState } : {}),
   };
-  appendFileSync(failureLogPath, `${JSON.stringify(entry)}\n`);
+  writeFailureLine(`${JSON.stringify(entry)}\n`);
 }
 
 /**
@@ -372,7 +423,10 @@ async function main(): Promise<void> {
       candidate => candidate.asset.toLowerCase() === context.requirements.asset.toLowerCase(),
     );
     const charged = context.result.extra?.chargedAmount;
-    if (!token || typeof charged !== "string" || !/^\d+$/.test(charged)) return;
+    if (!token || typeof charged !== "string" || !/^\d+$/.test(charged)) {
+      stats.malformedSettleCharges += 1;
+      return;
+    }
     stats.paidRequests += 1;
     stats.chargedAtomic[token.key] += BigInt(charged);
   });
@@ -411,12 +465,19 @@ async function main(): Promise<void> {
   });
 
   app.get("/stress/stats", (_req, res) => {
+    const cpu = process.cpuUsage(stats.startCpu);
+    const cpuSecs = Number(((cpu.user + cpu.system) / 1_000_000).toFixed(3));
+    const rssMb = Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(1));
     res.json({
       startedAt: stats.startedAt,
       target: stressTarget.target,
       facilitatorHost: stressTarget.facilitatorHost,
       paidRequests: stats.paidRequests,
       refundRequests: stats.refundRequests,
+      malformedSettleCharges: stats.malformedSettleCharges,
+      droppedFailureLogs: stats.droppedFailureLogs,
+      cpuSecs,
+      rssMb,
       chargedAtomic: {
         usdc: stats.chargedAtomic.usdc.toString(),
         cbbtc: stats.chargedAtomic.cbbtc.toString(),
@@ -440,7 +501,7 @@ async function main(): Promise<void> {
     res.json({ ok: true });
   });
 
-  app.listen(PORT, () => {
+  const server = app.listen(PORT, () => {
     console.log(`Batch-settlement stress server listening at http://localhost:${PORT}`);
     console.log(`  facilitator: ${stressTarget.facilitatorUrl} (target: ${stressTarget.target})`);
     console.log(`  receivers: ${RECEIVER_COUNT} (seed-derived), tokens: usdc, cbbtc`);
@@ -450,6 +511,16 @@ async function main(): Promise<void> {
     console.log(`  failure log: ${failureLogPath}`);
     console.log("  GET /stress/:receiver/:token  GET /stress/config  GET /stress/stats");
   });
+
+  const shutdown = (): void => {
+    server.close(() => {
+      failureStreamClosed = true;
+      flushFailureQueue();
+      failureStream.end(() => process.exit(0));
+    });
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
 }
 
 main().catch(error => {

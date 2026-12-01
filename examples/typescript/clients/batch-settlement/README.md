@@ -128,6 +128,28 @@ STRESS_BACKLOG_WAIT=2h STRESS_BACKLOG_POLL_INTERVAL=2m \
 pnpm dev:stress
 ```
 
+Quick 10-minute test (fewer channels, warmup + mini-ladder with stop rules, no post-run wait):
+
+```bash
+RESOURCE_SERVER_URL=http://localhost:4022 \
+STRESS_SEED=x402-stress-quick \
+STRESS_CHANNELS=40 STRESS_WARMUP_SHARE=1 \
+STRESS_RATES=1,3,5 STRESS_STEP_DURATION=2m STRESS_REST_DURATION=30s \
+STRESS_BACKLOG_WAIT=0 \
+pnpm dev:stress
+```
+
+2-hour soak with warmup and mid-run backlog sampling (observes hourly claim passes during the run):
+
+```bash
+RESOURCE_SERVER_URL=http://localhost:4022 \
+STRESS_SEED=x402-stress-soak \
+STRESS_CHANNELS=500 STRESS_WARMUP_SHARE=0.8 \
+STRESS_RPS=2.7778 STRESS_DURATION=110m \
+STRESS_BACKLOG_SAMPLE_INTERVAL=10m STRESS_BACKLOG_WAIT=10m \
+pnpm dev:stress
+```
+
 ### Where the claim and settle numbers come from
 
 `endBacklog` (`channelsClaimed`, `unclaimedChannels`, `pairsSettled`, `unsettledPairs`, `unclaimedAtomic`) is not read from the facilitator or its worker, so it works against any environment that settles on Base Sepolia:
@@ -161,6 +183,16 @@ Ctrl-C stops new arrivals, waits for in-flight requests, and writes the final re
 | `STRESS_DURATION` | `10m` | Steady phase length (`500ms`, `90s`, `10m`, `2h`) |
 | `STRESS_OPEN_CONCURRENCY` | `8` | Maximum simultaneous initial channel deposits during the opening ramp |
 | `STRESS_MAX_INFLIGHT` | `64` | In-flight request cap; arrivals over it are dropped and counted |
+| `STRESS_WARMUP_SHARE` | `0.8` | Fraction of channels opened in the dedicated `warmup` phase before steady/ladder starts (`0` disables warmup) |
+| `STRESS_WARMUP_TIMEOUT` | `10m` | Maximum duration for the warmup phase |
+| `STRESS_RATES` | unset | Comma-separated RPS ladder (e.g. `1,3,5`); runs stepped rates with stop rules instead of a single steady phase |
+| `STRESS_STEP_DURATION` | `2m` | Duration of each step when `STRESS_RATES` is set |
+| `STRESS_REST_DURATION` | `30s` | Rest period between ladder steps |
+| `STRESS_REQUEST_TIMEOUT` | `30s` | Per-request HTTP timeout |
+| `STRESS_BACKLOG_SAMPLE_INTERVAL` | `0` | Periodic onchain backlog sampling interval during steady/ladder (`0` disables mid-run sampling) |
+| `STRESS_MAX_ERROR_RATE` | `0.05` | Stop-rule and verdict limit on response error rate (0-1) |
+| `STRESS_MIN_ACHIEVED_FRACTION` | `0.9` | Stop-rule and verdict minimum `achieved / offered` ratio (0-1) |
+| `STRESS_MAX_P99_MS` | unset | Optional stop-rule and verdict limit on voucher p99 latency in ms |
 | `STRESS_REFUND_PROBABILITY` | `0.005` | Probability of a partial refund after a successful voucher |
 | `STRESS_REFUND_FRACTION` | `0.05` | Fraction of the locally refundable balance requested by a refund |
 | `STRESS_REFUND_MIN_ATOMIC` | `10` | Minimum partial refund amount in token atomic units |

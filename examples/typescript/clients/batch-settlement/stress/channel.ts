@@ -240,6 +240,7 @@ export class StressChannel {
 
   private readonly stats: StressStats;
   private readonly failureRecorder: StressFailureRecorder;
+  private readonly requestTimeoutMs: number;
   private readonly storage = new CapturingStorage();
   private readonly scheme: BatchSettlementEvmScheme;
   private readonly fetchPaid: typeof fetch;
@@ -262,6 +263,7 @@ export class StressChannel {
    * @param options.depositMultiplier - Deposit size as a multiple of the request amount.
    * @param options.depositBudget - Optional monotonic deposit budget for this token.
    * @param options.failureRecorder - Persistent failure recorder.
+   * @param options.requestTimeoutMs - Per-request HTTP timeout in milliseconds.
    * @param options.stats - Shared stats collector.
    */
   constructor(
@@ -277,6 +279,7 @@ export class StressChannel {
       depositMultiplier: number;
       depositBudget?: AtomicBudget;
       failureRecorder: StressFailureRecorder;
+      requestTimeoutMs: number;
       stats: StressStats;
     },
   ) {
@@ -285,6 +288,7 @@ export class StressChannel {
     this.receiver = options.receiver;
     this.url = `${options.baseUrl}/stress/${options.receiverIndex}/${options.token.key}`;
     this.stats = options.stats;
+    this.requestTimeoutMs = options.requestTimeoutMs;
 
     const voucherSigner = toClientEvmSigner(deriveVoucherSigner(options.seed, index));
     const depositBudget = options.depositBudget;
@@ -491,7 +495,7 @@ export class StressChannel {
     const request = input instanceof Request ? input : new Request(input, init);
     const header = request.headers.get("payment-signature") ?? request.headers.get("x-payment");
     if (!header) {
-      return fetch(request);
+      return this.fetchWithTimeout(request);
     }
     const { payload } = decodeHeader<{ payload: { type?: string } }>(header);
     const requestKind: RequestKind =
@@ -504,7 +508,7 @@ export class StressChannel {
 
     if (payload.type === "refund") {
       const startedAt = performance.now();
-      const response = await fetch(request);
+      const response = await this.fetchWithTimeout(request);
       this.lastRefundLatencyMs = performance.now() - startedAt;
       attempt.httpStatus = response.status;
       if (!response.ok) {
@@ -521,7 +525,7 @@ export class StressChannel {
       return response;
     }
     const startedAt = performance.now();
-    const response = await fetch(request);
+    const response = await this.fetchWithTimeout(request);
     this.lastLeg = { kind: requestKind, latencyMs: performance.now() - startedAt };
     attempt.httpStatus = response.status;
     if (!response.ok) {
@@ -537,6 +541,23 @@ export class StressChannel {
     }
     return response;
   };
+
+  /**
+   * Runs `fetch` with a bounded per-request timeout signal.
+   *
+   * @param request - HTTP request to send.
+   * @returns Upstream HTTP response.
+   */
+  private fetchWithTimeout(request: Request): Promise<Response> {
+    if (this.requestTimeoutMs <= 0) {
+      return fetch(request);
+    }
+    const timeoutSignal = AbortSignal.timeout(this.requestTimeoutMs);
+    const signal = request.signal
+      ? AbortSignal.any([request.signal, timeoutSignal])
+      : timeoutSignal;
+    return fetch(request, { signal });
+  }
 
   /**
    * Reads the amount the server charged for the request from PAYMENT-RESPONSE.

@@ -1,4 +1,6 @@
-export type PhaseName = "steady";
+import { LatencyHistogram } from "./histogram";
+
+export type PhaseName = string;
 export type RequestKind = "deposit" | "topup" | "voucher";
 export type FailureKind = RequestKind | "refund";
 export type TokenKey = "usdc" | "cbbtc";
@@ -6,15 +8,65 @@ export type TokenKey = "usdc" | "cbbtc";
 const KINDS: RequestKind[] = ["deposit", "topup", "voucher"];
 const TOKENS: TokenKey[] = ["usdc", "cbbtc"];
 const TOKEN_DECIMALS: Record<TokenKey, number> = { usdc: 6, cbbtc: 8 };
-const PERCENTILES = [50, 95, 99] as const;
+
+export type LatencySummary = {
+  count: number;
+  meanMs: number;
+  p50Ms: number;
+  p95Ms: number;
+  p99Ms: number;
+  maxMs: number;
+};
+
+export type PhaseReportSummary = {
+  durationSecs: number;
+  offered: number;
+  offeredPerSec: number;
+  achieved: number;
+  achievedPerSec: number;
+  achievedFraction: number;
+  depositsPerSec: number;
+  topupsPerSec: number;
+  vouchersPerSec: number;
+  failuresPerSec: number;
+  refundsPerSec: number;
+  refundFailuresPerSec: number;
+  requests: Record<RequestKind, number>;
+  failed: number;
+  aborted: number;
+  skippedBusy: number;
+  skippedInflight: number;
+  skippedBudget: number;
+  saturatedPct: number;
+  meanOccupancyMs: number;
+  cpuSecs: number;
+  corrective402: number;
+  refunds: number;
+  refundFailures: number;
+  refundSkipped: number;
+  latency: Record<RequestKind, LatencySummary>;
+  refundLatency: LatencySummary;
+  charged: Record<TokenKey, string>;
+  chargedAtomic: Record<TokenKey, string>;
+  chargedPerSec: Record<TokenKey, string>;
+  errors: Record<string, number>;
+  refundErrors: Record<string, number>;
+};
 
 type PhaseStats = {
   startedAt: number;
   endedAt: number | undefined;
+  startCpu: NodeJS.CpuUsage;
+  cpuMicros: number | undefined;
   offered: number;
+  aborted: number;
   skippedBusy: number;
   skippedInflight: number;
   skippedBudget: number;
+  ticksTotal: number;
+  ticksSaturated: number;
+  occupancyMsSum: number;
+  released: number;
   ok: Record<RequestKind, number>;
   failed: number;
   corrective402: number;
@@ -24,8 +76,8 @@ type PhaseStats = {
   refundSkipped: number;
   refundErrors: Map<string, number>;
   charged: Record<TokenKey, bigint>;
-  latencyMs: Record<RequestKind, number[]>;
-  refundLatencyMs: number[];
+  latency: Record<RequestKind, LatencyHistogram>;
+  refundLatency: LatencyHistogram;
 };
 
 export type FailureEvent = {
@@ -58,12 +110,12 @@ type ChannelFailureSummary = {
  * Computes a percentile with the nearest-rank method.
  *
  * @param sorted - Ascending sorted samples.
- * @param percentile - Percentile in [0, 100].
+ * @param p - Percentile in [0, 100].
  * @returns The percentile value, or 0 for no samples.
  */
-export function percentile(sorted: number[], percentile: number): number {
+export function percentile(sorted: number[], p: number): number {
   if (sorted.length === 0) return 0;
-  const rank = Math.ceil((percentile / 100) * sorted.length);
+  const rank = Math.ceil((p / 100) * sorted.length);
   return sorted[Math.min(sorted.length - 1, Math.max(0, rank - 1))];
 }
 
@@ -77,10 +129,17 @@ function emptyPhase(now: number): PhaseStats {
   return {
     startedAt: now,
     endedAt: undefined,
+    startCpu: process.cpuUsage(),
+    cpuMicros: undefined,
     offered: 0,
+    aborted: 0,
     skippedBusy: 0,
     skippedInflight: 0,
     skippedBudget: 0,
+    ticksTotal: 0,
+    ticksSaturated: 0,
+    occupancyMsSum: 0,
+    released: 0,
     ok: { deposit: 0, topup: 0, voucher: 0 },
     failed: 0,
     corrective402: 0,
@@ -90,8 +149,12 @@ function emptyPhase(now: number): PhaseStats {
     refundSkipped: 0,
     refundErrors: new Map(),
     charged: { usdc: 0n, cbbtc: 0n },
-    latencyMs: { deposit: [], topup: [], voucher: [] },
-    refundLatencyMs: [],
+    latency: {
+      deposit: new LatencyHistogram(),
+      topup: new LatencyHistogram(),
+      voucher: new LatencyHistogram(),
+    },
+    refundLatency: new LatencyHistogram(),
   };
 }
 
@@ -121,11 +184,23 @@ export function formatTokenAtomic(token: TokenKey, atomic: bigint): string {
 }
 
 /**
- * Collects request outcomes, rates and latencies across the steady phase.
+ * Divides an atomic BigInt by a duration in seconds without precision loss.
+ *
+ * @param atomic - Total atomic amount.
+ * @param seconds - Duration in seconds.
+ * @returns Atomic units per second rounded to the nearest integer.
+ */
+function atomicPerSecond(atomic: bigint, seconds: number): bigint {
+  const millis = BigInt(Math.max(1, Math.round(seconds * 1000)));
+  return (atomic * 1000n + millis / 2n) / millis;
+}
+
+/**
+ * Collects request outcomes, rates, latencies and saturation metrics across phases.
  */
 export class StressStats {
-  private current: PhaseName = "steady";
-  private readonly phases: Record<PhaseName, PhaseStats>;
+  private current: PhaseName;
+  private readonly phases = new Map<PhaseName, PhaseStats>();
   private readonly errorsByToken: Record<TokenKey, number> = { usdc: 0, cbbtc: 0 };
   private readonly errorsByKind: Record<FailureKind, number> = {
     deposit: 0,
@@ -152,11 +227,13 @@ export class StressStats {
   private lastProgressAt = Date.now();
 
   /**
-   * Starts the clock on the steady phase.
+   * Initializes stats with an initial phase name.
+   *
+   * @param initialPhase - First phase name (defaults to `steady`).
    */
-  constructor() {
-    const now = Date.now();
-    this.phases = { steady: emptyPhase(now) };
+  constructor(initialPhase: PhaseName = "steady") {
+    this.current = initialPhase;
+    this.phases.set(initialPhase, emptyPhase(Date.now()));
   }
 
   /**
@@ -169,22 +246,44 @@ export class StressStats {
   }
 
   /**
-   * Switches the active phase.
+   * Returns the total atomic amounts charged across all phases.
    *
-   * @param phase - Phase that begins now.
+   * @returns Total charged atomic amounts by token.
    */
-  startPhase(phase: PhaseName): void {
-    const now = Date.now();
-    this.phases[this.current].endedAt ??= now;
-    this.current = phase;
-    this.phases[phase] = emptyPhase(now);
+  get totalChargedAtomic(): Record<TokenKey, bigint> {
+    const totals: Record<TokenKey, bigint> = { usdc: 0n, cbbtc: 0n };
+    for (const phase of this.phases.values()) {
+      totals.usdc += phase.charged.usdc;
+      totals.cbbtc += phase.charged.cbbtc;
+    }
+    return totals;
   }
 
   /**
-   * Stamps the end of the active phase.
+   * Switches to a new active phase, stamping the end of the previous one.
+   *
+   * @param phase - Phase name that begins now.
+   */
+  startPhase(phase: PhaseName): void {
+    this.endPhase();
+    this.current = phase;
+    this.phases.set(phase, emptyPhase(Date.now()));
+    this.lastProgress = this.totals();
+    this.lastProgressAt = Date.now();
+  }
+
+  /**
+   * Stamps the end time and CPU usage of the active phase.
    */
   endPhase(): void {
-    this.phases[this.current].endedAt ??= Date.now();
+    const active = this.activePhase();
+    if (active.endedAt === undefined) {
+      active.endedAt = Date.now();
+    }
+    if (active.cpuMicros === undefined) {
+      const delta = process.cpuUsage(active.startCpu);
+      active.cpuMicros = delta.user + delta.system;
+    }
   }
 
   /**
@@ -200,35 +299,68 @@ export class StressStats {
    * Records an arrival the load generator tried to send.
    */
   recordOffered(): void {
-    this.phases[this.current].offered += 1;
+    this.activePhase().offered += 1;
+  }
+
+  /**
+   * Records whether the scheduler was at the in-flight ceiling on an arrival tick.
+   *
+   * @param saturated - True when `inflight >= maxInflight`.
+   */
+  recordTick(saturated: boolean): void {
+    const phase = this.activePhase();
+    phase.ticksTotal += 1;
+    if (saturated) {
+      phase.ticksSaturated += 1;
+    }
+  }
+
+  /**
+   * Records how long a channel was occupied by one dispatched request (including any refund).
+   *
+   * @param ms - Elapsed milliseconds from dispatch until the channel became free.
+   */
+  recordOccupancy(ms: number): void {
+    const phase = this.activePhase();
+    phase.occupancyMsSum += ms;
+    phase.released += 1;
+  }
+
+  /**
+   * Records requests still in flight when the drain grace period expired.
+   *
+   * @param count - Number of aborted requests.
+   */
+  recordAborted(count: number): void {
+    this.activePhase().aborted += count;
   }
 
   /**
    * Records an arrival dropped because its channel was busy.
    */
   recordSkippedBusy(): void {
-    this.phases[this.current].skippedBusy += 1;
+    this.activePhase().skippedBusy += 1;
   }
 
   /**
    * Records an arrival dropped because the in-flight cap was reached.
    */
   recordSkippedInflight(): void {
-    this.phases[this.current].skippedInflight += 1;
+    this.activePhase().skippedInflight += 1;
   }
 
   /**
    * Records an arrival skipped because its token budget was exhausted.
    */
   recordSkippedBudget(): void {
-    this.phases[this.current].skippedBudget += 1;
+    this.activePhase().skippedBudget += 1;
   }
 
   /**
    * Records a corrective 402, where the server answered a paid request with fresh channel state.
    */
   recordCorrective402(): void {
-    this.phases[this.current].corrective402 += 1;
+    this.activePhase().corrective402 += 1;
   }
 
   /**
@@ -240,9 +372,9 @@ export class StressStats {
    * @param charged - Amount charged by the server for this request.
    */
   recordSuccess(kind: RequestKind, latencyMs: number, token: TokenKey, charged: bigint): void {
-    const phase = this.phases[this.current];
+    const phase = this.activePhase();
     phase.ok[kind] += 1;
-    phase.latencyMs[kind].push(latencyMs);
+    phase.latency[kind].recordMs(latencyMs);
     phase.charged[token] += charged;
   }
 
@@ -252,7 +384,7 @@ export class StressStats {
    * @param event - Failure details, including token, kind and channel.
    */
   recordFailure(event: FailureEvent): void {
-    const phase = this.phases[this.current];
+    const phase = this.activePhase();
     if (event.kind === "refund") {
       phase.refundFailures += 1;
       phase.refundErrors.set(event.reason, (phase.refundErrors.get(event.reason) ?? 0) + 1);
@@ -290,9 +422,9 @@ export class StressStats {
    * @param latencyMs - Paid refund HTTP-leg latency.
    */
   recordRefundSuccess(latencyMs: number): void {
-    const phase = this.phases[this.current];
+    const phase = this.activePhase();
     phase.refunds += 1;
-    phase.refundLatencyMs.push(latencyMs);
+    phase.refundLatency.recordMs(latencyMs);
   }
 
   /**
@@ -301,7 +433,7 @@ export class StressStats {
    * @param reason - Normalized, bounded failure reason.
    */
   recordRefundFailure(reason: string): void {
-    const phase = this.phases[this.current];
+    const phase = this.activePhase();
     phase.refundFailures += 1;
     phase.refundErrors.set(reason, (phase.refundErrors.get(reason) ?? 0) + 1);
   }
@@ -310,7 +442,7 @@ export class StressStats {
    * Records a refund skipped because the channel had no usable refundable balance.
    */
   recordRefundSkipped(): void {
-    this.phases[this.current].refundSkipped += 1;
+    this.activePhase().refundSkipped += 1;
   }
 
   /**
@@ -327,17 +459,33 @@ export class StressStats {
       ((current - previous) / seconds).toFixed(2);
     this.lastProgress = totals;
     this.lastProgressAt = now;
-    const phase = this.phases[this.current];
+    const phase = this.activePhase();
+    const satPct =
+      phase.ticksTotal > 0 ? ((phase.ticksSaturated / phase.ticksTotal) * 100).toFixed(1) : "0.0";
     return (
       `[${this.current}] offered=${rate(totals.offered, last.offered)}/s ` +
       `achieved=${rate(totals.ok, last.ok)}/s deposits=${rate(totals.deposits, last.deposits)}/s ` +
       `topups=${rate(totals.topups, last.topups)}/s vouchers=${rate(totals.vouchers, last.vouchers)}/s ` +
       `refunds=${rate(totals.refunds, last.refunds)}/s ` +
       `refundFailures=${rate(totals.refundFailures, last.refundFailures)}/s ` +
-      `failures=${rate(totals.failed, last.failed)}/s inflight=${this.inflight} ` +
+      `failures=${rate(totals.failed, last.failed)}/s inflight=${this.inflight} sat=${satPct}% ` +
       `(total ok=${totals.ok} failed=${totals.failed} skippedBusy=${phase.skippedBusy} ` +
       `skippedInflight=${phase.skippedInflight} skippedBudget=${phase.skippedBudget})`
     );
+  }
+
+  /**
+   * Builds the summary for a single named phase.
+   *
+   * @param name - Phase name.
+   * @returns Phase report summary.
+   */
+  phaseReportFor(name: PhaseName): PhaseReportSummary {
+    const phase = this.phases.get(name);
+    if (!phase) {
+      throw new Error(`unknown stress phase: ${name}`);
+    }
+    return this.phaseReport(phase);
   }
 
   /**
@@ -345,12 +493,21 @@ export class StressStats {
    *
    * @returns A JSON-serializable phase report keyed by phase name.
    */
-  phaseReports(): Record<PhaseName, Record<string, unknown>> {
-    const report = {} as Record<PhaseName, Record<string, unknown>>;
-    for (const name of ["steady"] as PhaseName[]) {
-      report[name] = this.phaseReport(this.phases[name]);
+  phaseReports(): Record<PhaseName, PhaseReportSummary> {
+    const report: Record<PhaseName, PhaseReportSummary> = {};
+    for (const [name, phase] of this.phases) {
+      report[name] = this.phaseReport(phase);
     }
     return report;
+  }
+
+  /**
+   * Returns the ordered phase names recorded so far.
+   *
+   * @returns Phase names in execution order.
+   */
+  phaseNames(): PhaseName[] {
+    return [...this.phases.keys()];
   }
 
   /**
@@ -358,22 +515,30 @@ export class StressStats {
    *
    * @returns A JSON-serializable overall report.
    */
-  overallReport(): Record<string, unknown> {
-    const merged = emptyPhase(Math.min(...Object.values(this.phases).map(p => p.startedAt)));
-    merged.endedAt = Math.max(...Object.values(this.phases).map(p => p.endedAt ?? Date.now()));
-    for (const phase of Object.values(this.phases)) {
+  overallReport(): PhaseReportSummary {
+    const all = [...this.phases.values()];
+    const merged = emptyPhase(Math.min(...all.map(p => p.startedAt)));
+    merged.endedAt = Math.max(...all.map(p => p.endedAt ?? Date.now()));
+    let cpuMicros = 0;
+    for (const phase of all) {
       merged.offered += phase.offered;
+      merged.aborted += phase.aborted;
       merged.skippedBusy += phase.skippedBusy;
       merged.skippedInflight += phase.skippedInflight;
       merged.skippedBudget += phase.skippedBudget;
+      merged.ticksTotal += phase.ticksTotal;
+      merged.ticksSaturated += phase.ticksSaturated;
+      merged.occupancyMsSum += phase.occupancyMsSum;
+      merged.released += phase.released;
       merged.failed += phase.failed;
       merged.corrective402 += phase.corrective402;
       merged.refunds += phase.refunds;
       merged.refundFailures += phase.refundFailures;
       merged.refundSkipped += phase.refundSkipped;
+      cpuMicros += phase.cpuMicros ?? 0;
       for (const kind of KINDS) {
         merged.ok[kind] += phase.ok[kind];
-        merged.latencyMs[kind].push(...phase.latencyMs[kind]);
+        merged.latency[kind].merge(phase.latency[kind]);
       }
       for (const token of TOKENS) {
         merged.charged[token] += phase.charged[token];
@@ -381,11 +546,12 @@ export class StressStats {
       for (const [reason, count] of phase.errors) {
         merged.errors.set(reason, (merged.errors.get(reason) ?? 0) + count);
       }
-      merged.refundLatencyMs.push(...phase.refundLatencyMs);
+      merged.refundLatency.merge(phase.refundLatency);
       for (const [reason, count] of phase.refundErrors) {
         merged.refundErrors.set(reason, (merged.refundErrors.get(reason) ?? 0) + count);
       }
     }
+    merged.cpuMicros = cpuMicros;
     return this.phaseReport(merged);
   }
 
@@ -413,12 +579,21 @@ export class StressStats {
   }
 
   /**
+   * Returns the active phase stats record.
+   *
+   * @returns Active phase stats.
+   */
+  private activePhase(): PhaseStats {
+    return this.phases.get(this.current)!;
+  }
+
+  /**
    * Returns the cumulative counters for the active phase.
    *
    * @returns Current totals.
    */
   private totals(): ProgressSnapshot {
-    const phase = this.phases[this.current];
+    const phase = this.activePhase();
     return {
       offered: phase.offered,
       ok: phase.ok.deposit + phase.ok.topup + phase.ok.voucher,
@@ -437,37 +612,39 @@ export class StressStats {
    * @param phase - Phase stats.
    * @returns A JSON-serializable report.
    */
-  private phaseReport(phase: PhaseStats): Record<string, unknown> {
+  private phaseReport(phase: PhaseStats): PhaseReportSummary {
     const seconds = Math.max(((phase.endedAt ?? Date.now()) - phase.startedAt) / 1000, 0.001);
     const okTotal = phase.ok.deposit + phase.ok.topup + phase.ok.voucher;
-    const latency: Record<string, Record<string, number>> = {};
-    for (const kind of KINDS) {
-      const sorted = [...phase.latencyMs[kind]].sort((a, b) => a - b);
-      latency[kind] = { count: sorted.length };
-      for (const p of PERCENTILES) {
-        latency[kind][`p${p}Ms`] = Math.round(percentile(sorted, p));
-      }
-    }
-    const sortedRefundLatency = [...phase.refundLatencyMs].sort((a, b) => a - b);
-    const refundLatency: Record<string, number> = { count: sortedRefundLatency.length };
-    for (const p of PERCENTILES) {
-      refundLatency[`p${p}Ms`] = Math.round(percentile(sortedRefundLatency, p));
-    }
-    const chargedPerSecond: Record<string, string> = {};
-    const charged: Record<string, string> = {};
+    const latency = {
+      deposit: phase.latency.deposit.toSummary(),
+      topup: phase.latency.topup.toSummary(),
+      voucher: phase.latency.voucher.toSummary(),
+    };
+    const refundLatency = phase.refundLatency.toSummary();
+    const chargedPerSecond: Record<TokenKey, string> = { usdc: "0", cbbtc: "0" };
+    const charged: Record<TokenKey, string> = { usdc: "0", cbbtc: "0" };
+    const chargedAtomic: Record<TokenKey, string> = { usdc: "0", cbbtc: "0" };
     for (const token of TOKENS) {
       charged[token] = formatTokenAtomic(token, phase.charged[token]);
+      chargedAtomic[token] = phase.charged[token].toString();
       chargedPerSecond[token] = formatTokenAtomic(
         token,
-        BigInt(Math.round(Number(phase.charged[token]) / seconds)),
+        atomicPerSecond(phase.charged[token], seconds),
       );
     }
+    const cpuMicros =
+      phase.cpuMicros ??
+      (() => {
+        const delta = process.cpuUsage(phase.startCpu);
+        return delta.user + delta.system;
+      })();
     return {
       durationSecs: Number(seconds.toFixed(1)),
       offered: phase.offered,
       offeredPerSec: Number((phase.offered / seconds).toFixed(3)),
       achieved: okTotal,
       achievedPerSec: Number((okTotal / seconds).toFixed(3)),
+      achievedFraction: phase.offered === 0 ? 1 : Number((okTotal / phase.offered).toFixed(4)),
       depositsPerSec: Number((phase.ok.deposit / seconds).toFixed(3)),
       topupsPerSec: Number((phase.ok.topup / seconds).toFixed(3)),
       vouchersPerSec: Number((phase.ok.voucher / seconds).toFixed(3)),
@@ -476,16 +653,24 @@ export class StressStats {
       refundFailuresPerSec: Number((phase.refundFailures / seconds).toFixed(3)),
       requests: { ...phase.ok },
       failed: phase.failed,
+      aborted: phase.aborted,
       skippedBusy: phase.skippedBusy,
       skippedInflight: phase.skippedInflight,
+      skippedBudget: phase.skippedBudget,
+      saturatedPct:
+        phase.ticksTotal === 0
+          ? 0
+          : Number(((phase.ticksSaturated / phase.ticksTotal) * 100).toFixed(2)),
+      meanOccupancyMs: phase.released === 0 ? 0 : Math.round(phase.occupancyMsSum / phase.released),
+      cpuSecs: Number((cpuMicros / 1_000_000).toFixed(3)),
       corrective402: phase.corrective402,
       refunds: phase.refunds,
       refundFailures: phase.refundFailures,
       refundSkipped: phase.refundSkipped,
-      skippedBudget: phase.skippedBudget,
       latency,
       refundLatency,
       charged,
+      chargedAtomic,
       chargedPerSec: chargedPerSecond,
       errors: Object.fromEntries([...phase.errors.entries()].sort((a, b) => b[1] - a[1])) as Record<
         string,
